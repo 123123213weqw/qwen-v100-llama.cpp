@@ -1,0 +1,85 @@
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -968,10 +968,10 @@
+ }
+ 
+ // Dedicated MoE multi-token kernel.
+-// Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+-// Block: one warp per token. The Volta specialization splits the batch along grid.z.
++// Grid: (row blocks per group, expert slots, row groups x token groups).
++// A warp still owns one token, including when several tokens select the same expert.
+ // No shared memory reduction needed since each warp works alone.
+-template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool sm70_gate = false>
++template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool sm70_gate = false, int sm70_warps = 0>
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+@@ -992,6 +992,8 @@
+ 
+     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+ 
++    constexpr bool sm70_down = sm70_warps != 0 && !has_fusion;
++
+     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+     if (shared_expert) {
+         vx = fusion.shared_up;
+@@ -1022,9 +1024,15 @@
+         }
+     }
+ 
+-    const uint32_t token_idx   = sm70_gate ? blockIdx.z*blockDim.y + threadIdx.y : threadIdx.y;
+-    const int      row0        = c_rows_per_block*blockIdx.x;
+-    const int      blocks_per_row_x = sm70_gate ? 2048 / qk : ncols_x / qk;
++    // Group the same few rows across all slots and tokens before advancing to the next rows.
++    // This improves reuse of the same expert weights in L2 without sorting IDs or changing the reduction.
++    constexpr int token_groups = sm70_warps ? 8/sm70_warps : 1;
++    const uint32_t token_base = sm70_warps ? (blockIdx.z % token_groups)*sm70_warps :
++                                sm70_gate  ? blockIdx.z*blockDim.y : 0;
++    const uint32_t token_idx = token_base + threadIdx.y;
++    const uint32_t row_group = sm70_warps ? blockIdx.z/token_groups : 0;
++    const int row0 = c_rows_per_block*(row_group*gridDim.x + blockIdx.x);
++    const int blocks_per_row_x = sm70_gate ? 2048/qk : sm70_down ? 512/qk : ncols_x/qk;
+     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
+ 
+     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+@@ -1192,11 +1200,22 @@
+                 !fusion.gate_bias && !fusion.x_bias && !fusion.x_scale && !fusion.gate_scale &&
+                 ncols_dst == 8 && ncols_x == 2048 && nrows_x == 512 && nchannels_dst == 8 &&
+                 ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+-            // Split independent tokens across CTAs. Preserve lane reduction order, including for the shared expert.
+             constexpr int warps = 2;
+-            const dim3 grid(nrows_x / rows_per_block, nchannels_dst + (fusion.shared_up != nullptr), ncols_dst / warps);
++            // Preserve the untiled dispatch for a standalone up + gate pair.
++            if (!fusion.shared_up) {
++                const dim3 grid(nblocks_rows, nchannels_dst, ncols_dst / warps);
++                const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, warps), 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true>, params,
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                    stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst,
++                    ncols_dst, ids_stride);
++                return;
++            }
++            constexpr int width = 8;
++            const dim3 grid(width, nchannels_dst + 1, (nblocks_rows/width)*(ncols_dst/warps));
+             const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, warps), 0, stream);
+-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true>, params,
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true, warps>, params,
+                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                 stride_row_x, stride_col_y, stride_col_dst,
+                 stride_channel_x, stride_channel_y, stride_channel_dst,
+@@ -1211,9 +1230,11 @@
+         if (!has_fusion && ncols_dst == 8 && ncols_x == 512 && nrows_x == 2048 && nchannels_dst == 8 &&
+                 ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+             constexpr int rows = 4;
+-            const dim3 grid(nrows_x / rows, nchannels_dst);
+-            const ggml_cuda_kernel_launch_params params(grid, block_dims, 0, stream);
+-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows, false>, params,
++            constexpr int warps = 4;
++            constexpr int width = 8;
++            const dim3 grid(width, nchannels_dst, (nrows_x/(rows*width))*(ncols_dst/warps));
++            const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, warps), 0, stream);
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows, false, false, warps>, params,
+                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                 stride_row_x, stride_col_y, stride_col_dst,
+                 stride_channel_x, stride_channel_y, stride_channel_dst,

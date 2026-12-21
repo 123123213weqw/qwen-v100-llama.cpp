@@ -1,0 +1,630 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 653b45c..f8b9c3d 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -144,29 +144,14 @@ struct common_sampler {
+         llama_sampler_reset(chain_backend);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
+-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+-        const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+-
+-        const llama_model * model = llama_get_model(ctx);
+-        const llama_vocab * vocab = llama_model_get_vocab(model);
+-
+-        const int n_vocab = llama_vocab_n_tokens(vocab);
+-
+-        if (sampled_probs) {
+-            const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
+-            cur.resize(sampled_probs_count);
+-            for (uint32_t i = 0; i < sampled_probs_count; ++i) {
+-                cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], sampled_probs[i]};
+-            }
+-        } else if (sampled_logits) {
+-            const uint32_t sampled_logits_count = llama_get_sampled_logits_count_ith(ctx, idx);
+-            cur.resize(sampled_logits_count);
+-            for (uint32_t i = 0; i < sampled_logits_count; i++) {
+-                cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
++    void set_logits(struct llama_context * ctx, int idx, const llama_sampled_row & row) {
++        if (row.probs || row.logits) {
++            cur.resize(row.count);
++            for (uint32_t i = 0; i < row.count; ++i) {
++                cur[i] = llama_token_data{row.ids[i], row.logits[i], row.probs ? row.probs[i] : 0.0f};
+             }
+         } else {
++            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
+             cur.resize(n_vocab);
+@@ -735,6 +720,15 @@ struct llama_sampler * common_sampler_get_backend(const struct common_sampler *
+ }
+ 
+ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
++    // Read the requested backend outputs before starting the sampling timer. Each getter already synchronizes.
++    const bool pure_greedy = gsmpl->is_pure_greedy();
++    llama_sampled_row row = {};
++    if (gsmpl->chain_backend) {
++        row.token = llama_get_sampled_token_ith(ctx, idx);
++    } else if (!pure_greedy) {
++        row = llama_get_sampled_row_ith(ctx, idx);
++    }
++
+     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
+     const auto tm = gsmpl->tm();
+ 
+@@ -746,14 +740,14 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+     // pure greedy: the chain would return the argmax of the raw logits, so skip the candidate array and the chain
+-    if (gsmpl->is_pure_greedy()) {
++    if (pure_greedy) {
+         return gsmpl->sample_greedy(ctx, idx);
+     }
+ 
+     // the backend ran the argmax chain: its token is the one the full chain would pick, and the raw logits
+     // were not copied to the host, so skip the full-vocabulary candidate array
+     if (gsmpl->chain_backend) {
+-        id = llama_get_sampled_token_ith(ctx, idx);
++        id = row.token;
+ 
+         if (id == LLAMA_TOKEN_NULL) {
+             // this sequence has no backend sampler (e.g. the backend does not support it): the CPU chain
+@@ -768,12 +762,12 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
+         return id;
+     }
+ 
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->set_logits(ctx, idx, row);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+     {
+-        id = llama_get_sampled_token_ith(ctx, idx);
++        id = row.token;
+ 
+         if (id != LLAMA_TOKEN_NULL) {
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+@@ -822,7 +816,7 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
+ 
+     // resampling:
+     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->set_logits(ctx, idx, row);
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+ 
+@@ -840,7 +834,9 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
+ }
+ 
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+-    llama_synchronize(ctx);
++    if (!gsmpl->params.backend_sampling) {
++        llama_synchronize(ctx);
++    }
+ 
+     return common_sampler_sample_impl(gsmpl, ctx, idx, grammar_first);
+ }
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 4619766..c8f01a0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1701,6 +1701,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             return;
+         }
+ 
++        // All drafting sequences read the same completed batch.
++        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
++        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             if (i_block_beg[seq_id] < 0) {
+                 continue;
+@@ -1712,9 +1716,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             auto & result = *dp.result;
+ 
+-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+-
+             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
+             const bool sample = params.probabilistic && dp.result_q;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index b54802f..d3b294a 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1051,7 +1051,10 @@ static __global__ void flash_attn_mask_to_KV_max(
+     KV_max[sequence*ne31 + jt] = KV_max_sj;
+ }
+ 
+-void ggml_cuda_flash_attn_ext_compact_mask(
++void ggml_cuda_flash_attn_sparse_q8_rows(
++        const void * k, const void * v, half * k_out, half * v_out, const int32_t * rows, int n_rows, cudaStream_t stream);
++
++void ggml_cuda_flash_attn_ext_compact_mask(ggml_backend_cuda_context & ctx,
+         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+ 
+ template<int D, int ncols1, int ncols2> // D == head size
+@@ -1366,7 +1369,45 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
+-    if (need_f16_K && K->type != GGML_TYPE_F16) {
++    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
++    const int gqa_ratio    = Q->ne[2] / K->ne[2];
++    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
++    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
++
++    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
++    int32_t n_kv_max = 0;
++    if (use_sparse) {
++        GGML_ASSERT(mask != nullptr);
++        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
++        GGML_ASSERT(n_kv_max_query > 0);
++        const int64_t list_width = cc == GGML_CUDA_CC_VOLTA ? std::min<int64_t>(ncols1, Q->ne[1]) : ncols1;
++        n_kv_max = std::min<int64_t>(K->ne[1], list_width*n_kv_max_query);
++
++        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
++
++        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
++        ggml_cuda_flash_attn_ext_compact_mask(ctx, mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
++    }
++
++    // One sorted list guarantees unique writes. Multiple query tiles can overlap, so prefill shares the dense conversion.
++    const auto q8_pair = [](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_Q8_0 && t->ne[0] == 256 && t->ne[2] == 2 && t->ne[3] == 1 &&
++               t->nb[2] == 8*sizeof(block_q8_0) && t->nb[1] == 2*t->nb[2];
++    };
++    const bool sparse_rows = use_sparse && cc == GGML_CUDA_CC_VOLTA && ntiles_x == 1 && mask->ne[3] == 1 &&
++        need_f16_K && need_f16_V && !V_is_K_view && q8_pair(K) && q8_pair(V) && K->ne[1] == V->ne[1];
++    if (sparse_rows) {
++        GGML_ASSERT(f16_extra.K && f16_extra.V);
++        ggml_cuda_flash_attn_sparse_q8_rows(K_data, V_data, (half *) f16_extra.K, (half *) f16_extra.V,
++                KV_max.ptr, n_kv_max, main_stream);
++        K_data = (const char *) f16_extra.K;
++        V_data = (const char *) f16_extra.V;
++        nb12 = nb22 = 256*sizeof(half);
++        nb11 = nb21 = 2*nb12;
++        nb13 = nb23 = K->ne[1]*nb11;
++    }
++
++    if (!sparse_rows && need_f16_K && K->type != GGML_TYPE_F16) {
+         const size_t bs = ggml_blck_size(K->type);
+         const size_t ts = ggml_type_size(K->type);
+ 
+@@ -1402,7 +1443,7 @@ void launch_fattn(
+         K_data = (char *) K_f16;
+     }
+ 
+-    if (need_f16_V && V->type != GGML_TYPE_F16) {
++    if (!sparse_rows && need_f16_V && V->type != GGML_TYPE_F16) {
+         if (V_is_K_view) {
+             V_data = K_data;
+             nb21   = nb11;
+@@ -1453,25 +1494,6 @@ void launch_fattn(
+     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
+     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
+ 
+-    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
+-    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+-    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
+-    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+-
+-    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+-    int32_t n_kv_max = 0;
+-    if (use_sparse) {
+-        GGML_ASSERT(mask != nullptr);
+-        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+-        GGML_ASSERT(n_kv_max_query > 0);
+-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+-
+-        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+-
+-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+-    }
+-
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 2cc3381..08cb9fb 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1936,12 +1936,20 @@ static __global__ void flash_attn_ext_f16(
+ 
+     const int stride_V = V_is_K_view ? s11 : s21;
+ 
+-    const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
++    int iter_k = (ne11 + nbatch_fa - 1) / nbatch_fa;
+     const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
+     const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
+ 
+     if (use_sparse) {
+         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
++#ifdef VOLTA_MMA_AVAILABLE
++        // A single shared list has the same live length for every head. Uniform fixup depends only on blocks per tile.
++        // Keep at least one work unit per block so even an empty partition writes its fixup record.
++        const int tiles = iter_z_gqa*ne12;
++        if (iter_j == 1 && ne33 == 1 && ne03 == 1 && gridDim.x > tiles && gridDim.x % tiles == 0) {
++            iter_k = max(int(gridDim.x)/tiles, (KV_max[0] + nbatch_fa - 1)/nbatch_fa);
++        }
++#endif
+     }
+ 
+     // kbc == k block continuous, current index in continuous ijk space.
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed62..89518b0 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -105,13 +105,146 @@ static __global__ void flash_attn_mask_to_sparse_indices(
+ }
+ #endif // !defined(GGML_USE_MUSA)
+ 
+-void ggml_cuda_flash_attn_ext_compact_mask(
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// One warp converts one live row (two 256-wide heads), with the same half2 multiply as the dense Q8_0 converter.
++static __global__ void flash_attn_sparse_q8_rows(
++        const block_q8_0 * k, const block_q8_0 * v, half2 * k_out, half2 * v_out, const int32_t * rows, int n_rows) {
++    const int pos = blockIdx.x*blockDim.y + threadIdx.y;
++    if (pos >= n_rows) {
++        return;
++    }
++    const int row = rows[pos];
++    if (row < 0) {
++        return;
++    }
++    constexpr int ws = ggml_cuda_get_physical_warp_size();
++    const block_q8_0 * x = (blockIdx.y == 0 ? k : v) + int64_t(row)*16;
++    half2 * y = (blockIdx.y == 0 ? k_out : v_out) + int64_t(row)*256;
++#pragma unroll
++    for (int i = 0; i < 256; i += ws) {
++        const int idx = i + threadIdx.x;
++        const block_q8_0 & b = x[idx/(QK8_0/2)];
++        const char2 qs = ((const char2 *) b.qs)[idx % (QK8_0/2)];
++        y[idx] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b.d));
++    }
++}
++
++// Scan the wide mask across SMs, then compact the much smaller bitmap in column order.
++// One block per list in the second pass keeps the order independent of CTA scheduling.
++static __global__ void flash_attn_mask_bits_8(
++        const half * mask, uint32_t * bits, int n_words, int nq, int64_t stride) {
++    constexpr int ws = ggml_cuda_get_physical_warp_size();
++    const int key = blockIdx.x*blockDim.x + threadIdx.x;
++    const int q0 = 8*blockIdx.y;
++    if (key/ws >= n_words) {
++        return;
++    }
++    bool visible = false;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        visible |= q0+i < nq && isfinite(__half2float(mask[(q0+i)*stride + key]));
++    }
++    const uint32_t vote = ggml_cuda_ballot((int) visible);
++    if (threadIdx.x % ws == 0) {
++        bits[int64_t(blockIdx.y)*n_words + key/ws] = vote;
++    }
++}
++
++static __global__ void flash_attn_compact_bits(
++        const uint32_t * bits, int * indices, int * counts, int n_words, int capacity) {
++    constexpr int ws = ggml_cuda_get_physical_warp_size();
++    __shared__ int offsets[512/ws];
++    __shared__ int total;
++    const int tid = threadIdx.x;
++    const int lane = tid % ws;
++    const int warp = tid / ws;
++    const int list = blockIdx.x;
++    bits += int64_t(list)*n_words;
++    indices += int64_t(list)*capacity;
++    if (tid == 0) {
++        total = 0;
++    }
++    for (int base = 0; base < n_words; base += blockDim.x) {
++        const int word = base + tid;
++        uint32_t val = word < n_words ? bits[word] : 0;
++        const int live = __popc(val);
++        int sum = live;
++#pragma unroll
++        for (int step = 1; step < ws; step *= 2) {
++            const int prev = __shfl_up_sync(0xffffffffu, sum, step);
++            if (lane >= step) {
++                sum += prev;
++            }
++        }
++        if (lane == ws - 1) {
++            offsets[warp] = sum;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int next = total;
++#pragma unroll
++            for (int w = 0; w < 512/ws; ++w) {
++                const int count = offsets[w];
++                offsets[w] = next;
++                next += count;
++            }
++            total = next;
++        }
++        __syncthreads();
++        int out = offsets[warp] + sum - live;
++        while (val && out < capacity) {
++            indices[out++] = word*ws + __ffs(val) - 1;
++            val &= val - 1;
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        counts[list] = min(total, capacity);
++    }
++    for (int i = total + tid; i < capacity; i += blockDim.x) {
++        indices[i] = -1;
++    }
++}
++#endif
++
++void ggml_cuda_flash_attn_sparse_q8_rows(
++        const void * k, const void * v, half * k_out, half * v_out, const int32_t * rows, int n_rows, cudaStream_t stream) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    constexpr int warps = 4;
++    const dim3 grid((n_rows + warps - 1)/warps, 2);
++    flash_attn_sparse_q8_rows<<<grid, dim3(WARP_SIZE, warps), 0, stream>>>(
++        (const block_q8_0 *) k, (const block_q8_0 *) v, (half2 *) k_out, (half2 *) v_out, rows, n_rows);
++    CUDA_CHECK(cudaGetLastError());
++#else
++    GGML_UNUSED_VARS(k, v, k_out, v_out, rows, n_rows, stream);
++    GGML_ABORT("unexpected Volta path");
++#endif
++}
++
++void ggml_cuda_flash_attn_ext_compact_mask(ggml_backend_cuda_context & ctx,
+         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
++#if defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
++    GGML_UNUSED(ctx);
++#endif
+ #ifdef GGML_USE_MUSA
+     GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+     GGML_ABORT("sparse flash attention is not supported on MUSA");
+ #else
+     const int64_t s31 = mask->nb[1] / sizeof(half);
++#if !defined(GGML_USE_HIP)
++    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA && ncols1 == 8 && mask->ne[3] == 1 &&
++            mask->ne[0] % WARP_SIZE == 0 && mask->ne[0] <= 1 << 24 && n_queries <= 8192) {
++        const int n_words = mask->ne[0] / WARP_SIZE;
++        const int n_lists = (n_queries + 7) / 8;
++        ggml_cuda_pool_alloc<uint32_t> bits(ctx.pool(), size_t(n_words)*n_lists);
++        const dim3 grid((mask->ne[0] + 255)/256, n_lists);
++        flash_attn_mask_bits_8<<<grid, 256, 0, stream>>>((const half *) mask->data, bits.ptr, n_words, n_queries, s31);
++        CUDA_CHECK(cudaGetLastError());
++        flash_attn_compact_bits<<<n_lists, 512, 0, stream>>>(bits.ptr, indices, counts, n_words, n_kv_max);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++#endif
+     const int64_t s33 = mask->nb[3] / sizeof(half);
+     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
+     const dim3 block_dim(256, 1, 1);
+@@ -217,7 +350,13 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
++    // Volta only has MMA for tiles of at least 32 columns. Use the 8x8 union, never the 1x8 gather.
++    const bool volta_union = cc == GGML_CUDA_CC_VOLTA && ncols1 == 8 && ncols2 == 8 &&
++        Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[2] == 16 && K->ne[2] == 2 &&
++        Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && mask && mask->ne[3] == 1 &&
++        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && !dst->src[4] && !dst->src[6];
++
++    return (volta_union || (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+@@ -230,6 +369,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
+     const ggml_tensor * Q = dst->src[0];
+ 
+ #if !defined(GGML_USE_MUSA)
++    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8) {
++        if (cc == GGML_CUDA_CC_VOLTA && Q->ne[1] <= 4 &&
++                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
++            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8, 8, type_K, type_V>(ctx, dst);
++            return;
++        }
++    }
+     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
+         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+@@ -824,6 +970,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+ 
+     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
++        if (cc == GGML_CUDA_CC_VOLTA && ncols2 == 8 && Q->ne[1] <= 2 &&
++                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
++            return BEST_FATTN_KERNEL_MMA_F16;
++        }
+         if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
+             return BEST_FATTN_KERNEL_VEC;
+         }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5a4a610..e8b8bc9 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -969,9 +969,9 @@ static __global__ void mul_mat_vec_q(
+ 
+ // Dedicated MoE multi-token kernel.
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+-// Block: (warp_size, ncols_dst) - each warp handles one token independently.
++// Block: one warp per token. The Volta specialization splits the batch along grid.z.
+ // No shared memory reduction needed since each warp works alone.
+-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
++template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool sm70_gate = false>
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+@@ -1010,11 +1010,11 @@ static __global__ void mul_mat_vec_q_moe(
+     float         glu_limit  = 0.0f;
+ 
+     if constexpr (has_fusion) {
+-        use_gate   = fusion.gate != nullptr;
++        use_gate   = sm70_gate || fusion.gate != nullptr;
+         vgate      = shared_expert ? fusion.shared_gate : fusion.gate;
+         x_bias     = (const float *) fusion.x_bias;
+         gate_bias  = (const float *) fusion.gate_bias;
+-        active_glu = fusion.glu_op;
++        active_glu = sm70_gate ? GGML_GLU_OP_SWIGLU : fusion.glu_op;
+         glu_limit  = fusion.glu_limit;
+         if constexpr (type == GGML_TYPE_NVFP4) {
+             x_scale    = (const float *) fusion.x_scale;
+@@ -1022,9 +1022,9 @@ static __global__ void mul_mat_vec_q_moe(
+         }
+     }
+ 
+-    const uint32_t token_idx   = threadIdx.y;
++    const uint32_t token_idx   = sm70_gate ? blockIdx.z*blockDim.y + threadIdx.y : threadIdx.y;
+     const int      row0        = c_rows_per_block*blockIdx.x;
+-    const int      blocks_per_row_x = ncols_x / qk;
++    const int      blocks_per_row_x = sm70_gate ? 2048 / qk : ncols_x / qk;
+     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
+ 
+     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+@@ -1083,7 +1083,7 @@ static __global__ void mul_mat_vec_q_moe(
+                     result *= x_scale[channel_x];
+                 }
+             }
+-            if (x_bias) {
++            if (!sm70_gate && x_bias) {
+                 result += x_bias[bias_idx];
+             }
+             if (use_gate) {
+@@ -1093,7 +1093,7 @@ static __global__ void mul_mat_vec_q_moe(
+                         gate_value *= gate_scale[channel_x];
+                     }
+                 }
+-                if (gate_bias) {
++                if (!sm70_gate && gate_bias) {
+                     gate_value += gate_bias[bias_idx];
+                 }
+                 switch (active_glu) {
+@@ -1187,6 +1187,41 @@ static void mul_mat_vec_q_moe_launch(
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+ 
++    if constexpr (type == GGML_TYPE_Q6_K) {
++        if (fusion.gate && (!fusion.shared_up || fusion.shared_gate) && fusion.glu_op == GGML_GLU_OP_SWIGLU &&
++                !fusion.gate_bias && !fusion.x_bias && !fusion.x_scale && !fusion.gate_scale &&
++                ncols_dst == 8 && ncols_x == 2048 && nrows_x == 512 && nchannels_dst == 8 &&
++                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
++            // Split independent tokens across CTAs. Preserve lane reduction order, including for the shared expert.
++            constexpr int warps = 2;
++            const dim3 grid(nrows_x / rows_per_block, nchannels_dst + (fusion.shared_up != nullptr), ncols_dst / warps);
++            const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, warps), 0, stream);
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true>, params,
++                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                stride_row_x, stride_col_y, stride_col_dst,
++                stride_channel_x, stride_channel_y, stride_channel_dst,
++                ncols_dst, ids_stride);
++            return;
++        }
++    }
++
++    // With two Q6_K blocks per row, a four-row warp amortizes the input reads.
++    // The longer fused up + gate projection instead needs the lower register pressure of two rows.
++    if constexpr (type == GGML_TYPE_Q6_K) {
++        if (!has_fusion && ncols_dst == 8 && ncols_x == 512 && nrows_x == 2048 && nchannels_dst == 8 &&
++                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
++            constexpr int rows = 4;
++            const dim3 grid(nrows_x / rows, nchannels_dst);
++            const ggml_cuda_kernel_launch_params params(grid, block_dims, 0, stream);
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows, false>, params,
++                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                stride_row_x, stride_col_y, stride_col_dst,
++                stride_channel_x, stride_channel_y, stride_channel_dst,
++                ncols_dst, ids_stride);
++            return;
++        }
++    }
++
+     if (has_fusion) {
+         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+             vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+diff --git a/include/llama.h b/include/llama.h
+index 7b95feb..872a71c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1237,6 +1237,18 @@ extern "C" {
+     // note: use only if the llama_context was created with at least one llama_sampler_seq_config
+     //
+ 
++    // Read one sampled row with a single synchronization. Pointers are borrowed until the next context update.
++    // count is the number of probability entries if present, otherwise the number of backend logits.
++    struct llama_sampled_row {
++        const float * probs;
++        const float * logits;
++        const llama_token * ids;
++        uint32_t count;
++        llama_token token;
++    };
++
++    LLAMA_API struct llama_sampled_row llama_get_sampled_row_ith(struct llama_context * ctx, int32_t i);
++
+     // Get the backend sampled token for the ith token.
+     // With multiple outputs, sampler state advances when the token is accepted,
+     // not when it is read through this function.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bd7be78..5aaf187 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4840,6 +4840,22 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+     return ctx->set_sampler(seq_id, smpl);
+ }
+ 
++llama_sampled_row llama_get_sampled_row_ith(llama_context * ctx, int32_t i) {
++    ctx->synchronize();
++
++    llama_sampled_row row = {};
++    row.probs  = ctx->get_sampled_probs_ith(i);
++    row.logits = ctx->get_sampled_logits_ith(i);
++    row.ids    = ctx->get_sampled_candidates_ith(i);
++    row.token  = ctx->get_sampled_token_ith(i);
++    if (row.probs) {
++        row.count = static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
++    } else if (row.logits) {
++        row.count = static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
++    }
++    return row;
++}
++
+ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+     ctx->synchronize();
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index aa37b8c..eab7268 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3886,7 +3886,14 @@ private:
+                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                         }
+ 
+-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                        // Text tokens remain stable through common_speculative_draft. Only media placeholders need filtering.
++                        const llama_tokens * prompt;
++                        if (slot.prompt.tokens.has_mtmd) {
++                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                            prompt = &slot.spec_prompt;
++                        } else {
++                            prompt = &slot.prompt.tokens.get_tokens();
++                        }
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
+ 
+@@ -3895,7 +3902,7 @@ private:
+                             /* .n_max    = */ n_draft_max,
+                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
+                             /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
++                            /* .prompt   = */ prompt,
+                             /* .result   = */ &slot.spec_draft,
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,

@@ -1,0 +1,90 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -14,6 +14,7 @@
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
+@@ -1632,6 +1633,25 @@
+ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+     int32_t selector_top_k = 0;
+ 
++    // The selector expects a uniform block length across all drafting sequences.
++    // Only the proposal block changes; target sampling and verification are unchanged.
++    struct horizon {
++        float rate = 0.32f;
++        int rounds = 0;
++        bool wide = false;
++
++        void update(uint16_t n) {
++            rate += 0.112f * ((n >= 3 ? 1.0f : 0.0f) - rate);
++            if (++rounds == 12) {
++                rounds = 0;
++                if (rate < 0.32f) { wide = false; }
++                if (rate > 0.55f) { wide = true;  }
++            }
++        }
++    };
++    std::vector<horizon> horizons;
++    bool auto_k = false;
++
+     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+@@ -1650,21 +1670,43 @@
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++
++        const char * flag = std::getenv("LLAMA_SM70_DFLASH_AUTO");
++        auto_k = flag && std::strcmp(flag, "1") == 0 && block_size == 8 && selector_top_k == 16 &&
++            this->params.n_max == 7 && this->params.n_min <= 1 &&
++            !this->params.probabilistic && this->params.p_min == 0.0f;
++        if (auto_k) {
++            horizons.resize(n_seq);
++            LOG_INF("%s: SM70 DFlash2 auto active: single K3/7, pos>=4096 or concurrent K3\n", __func__);
++        }
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            if (auto_k) {
++                horizons[seq_id] = horizon{};
++            }
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
++        if (auto_k && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            horizons[seq_id].update(n_accepted);
++        }
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
++
++        const bool single = auto_k && std::count_if(dparams.begin(), dparams.end(),
++                [](const auto & p) { return p.drafting; }) == 1;
+ 
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+@@ -1681,7 +1723,8 @@
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const bool narrow = auto_k && (!single || n >= 4096 || !horizons[seq_id].wide);
++            const int32_t n_draft = narrow ? 3 : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
