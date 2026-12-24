@@ -1,0 +1,58 @@
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -971,7 +971,7 @@
+ // Grid: (row blocks per group, expert slots, row groups x token groups).
+ // A warp still owns one token, including when several tokens select the same expert.
+ // No shared memory reduction needed since each warp works alone.
+-template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool sm70_gate = false, int sm70_warps = 0>
++template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool sm70_gate = false, int sm70_warps = 0, int group_count = 0>
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+@@ -1026,7 +1026,7 @@
+ 
+     // Group the same few rows across all slots and tokens before advancing to the next rows.
+     // This improves reuse of the same expert weights in L2 without sorting IDs or changing the reduction.
+-    constexpr int token_groups = sm70_warps ? 8/sm70_warps : 1;
++    constexpr int token_groups = group_count ? group_count : (sm70_warps ? 8/sm70_warps : 1);
+     const uint32_t token_base = sm70_warps ? (blockIdx.z % token_groups)*sm70_warps :
+                                 sm70_gate  ? blockIdx.z*blockDim.y : 0;
+     const uint32_t token_idx = token_base + threadIdx.y;
+@@ -1194,6 +1194,37 @@
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++
++    // Narrow speculative verification on Volta. Each warp still reduces one token.
++    if constexpr (type == GGML_TYPE_Q6_K) {
++        if (ncols_dst >= 2 && ncols_dst <= 4 && nchannels_dst == 8 &&
++                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
++            constexpr int width = 8;
++            if (fusion.gate && fusion.shared_up && fusion.shared_gate && fusion.glu_op == GGML_GLU_OP_SWIGLU &&
++                    !fusion.gate_bias && !fusion.x_bias && !fusion.x_scale && !fusion.gate_scale &&
++                    ncols_x == 2048 && nrows_x == 512) {
++                const dim3 grid(width, nchannels_dst + 1, nblocks_rows/width);
++                const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, ncols_dst), 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true, 1, 1>, params,
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                    stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst,
++                    ncols_dst, ids_stride);
++                return;
++            }
++            if (!has_fusion && ncols_x == 512 && nrows_x == 2048) {
++                constexpr int rows = 4;
++                const dim3 grid(width, nchannels_dst, nrows_x/(rows*width));
++                const ggml_cuda_kernel_launch_params params(grid, dim3(warp_size, ncols_dst), 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows, false, false, 1, 1>, params,
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                    stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst,
++                    ncols_dst, ids_stride);
++                return;
++            }
++        }
++    }
+ 
+     if constexpr (type == GGML_TYPE_Q6_K) {
+         if (fusion.gate && (!fusion.shared_up || fusion.shared_gate) && fusion.glu_op == GGML_GLU_OP_SWIGLU &&

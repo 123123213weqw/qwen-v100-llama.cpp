@@ -119,6 +119,42 @@
         "hyper-connection-kernel-fusion"
       ]
     },
+    "qwen4-a3b-dflash-auto": {
+      "upstream_commit": "8e86d543c8aa4eec47596480d769102894ec3e05",
+      "files": [
+        "qwen4-a3b/01-parallel-verification-sampling.patch",
+        "qwen4-a3b/02-argmax-multiblock.patch",
+        "qwen4-a3b/03-greedy-backend-sampling.patch",
+        "qwen4-a3b/04-hyper-connection-fusion.patch",
+        "qwen4-a3b/05-sm70-attention-moe-sampling.patch",
+        "qwen4-a3b/06-sm70-moe-eight.patch",
+        "qwen4-a3b/07-sm70-moe-narrow.patch",
+        "qwen4-a3b/08-dflash2-auto.patch"
+      ],
+      "sha256": [
+        "7cf49c6eaa694e4da4615a9c8cf6aadea050c3ac4718753b1617b9a1b3c2a199",
+        "5ea20e1d31cb9baa98ea5510b4ad7bc4a6198ce9f1a164fbcce113242f18fe47",
+        "8804a3f44b33b9490a9598711a1d25273137a92ada6910ff6be85bc321223ee1",
+        "0f277cbfbce95f6a7ebafa3a523610ae7b6ebd721c4db80cb178e6fa7a9d74eb",
+        "00e6c06af5cbd55402972b0814f4eb620cf441318ccaa418777ae27a111900f9",
+        "98b00fdcd790b36e59cdc39f7c6ac09c5edc6315278ba2f2e8d8f18423d6a4bc",
+        "4ec546a651bad9ce444fd602c3ec99dba9b49b83de58b8d955a57f73c45b0ecf",
+        "4823ae9d6c7ca05584c4c317bce7e0f2871dfa61e224ee000b5ab4f1323279de"
+      ],
+      "components": [
+        "greedy-sampling-fast-path",
+        "parallel-verification-batch-sampling",
+        "argmax-multiblock",
+        "greedy-backend-sampling",
+        "hyper-connection-kernel-fusion",
+        "sm70-sparse-kv-conversion",
+        "sm70-flash-attention",
+        "sampled-row-export",
+        "sm70-q6k-moe-eight",
+        "sm70-q6k-moe-narrow",
+        "dflash2-adaptive-horizon"
+      ]
+    },
     "production-current-2026-08-29": {
       "file": "production-current-2026-08-29.patch",
       "sha256": "b0a18fc0d16f8283665c57cc3136b461142f308ed71e5451fc1f3f704cc513ab",

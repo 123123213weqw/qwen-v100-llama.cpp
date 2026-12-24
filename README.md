@@ -34,6 +34,15 @@ speculation and the MTP draft does not fit at long context, see the
 [`results/`](results/), and the production communication overlay is
 [`config/sm70-matched-allreduce.sh`](config/sm70-matched-allreduce.sh).
 
+## Serving lab (experimental)
+
+The [portable transport core and CPU-only tests](serving/README.md) cover
+HTTPS connection reuse, lossless gzip and incremental request bodies.
+The [vLLM-inspired scheduling plan](docs/v100-serving-lab.zh-CN.md) is a
+**proposal**, not a replacement inference engine or a GPU speedup claim.
+No model, service or build default changes. Run the transport tests from the
+repository root with Python 3.11+: `python3 -m unittest -v serving.test_transport`.
+
 ## Planned support
 
 - **Edge0-145B** (`edge0-strata`) — 145B latent MoE, ~10.12B active parameters,
@@ -76,6 +85,8 @@ For Inkling, use [the separate source pin, SM70 build, and replica runner](docs/
 For Qwen4-35B-A3B, use [its source pin, SM70 build, and dual-card runner](docs/qwen4-35b-a3b-dual-v100-2026-12-07.zh-CN.md).
 The faster [`qwen4-a3b-fused`](docs/qwen4-35b-a3b-fused-2026-12-08.zh-CN.md) stack uses the same
 runner with `LLAMA_SERVER=.work/build-qwen4-a3b-fused/bin/llama-server`.
+The [adaptive DFlash2 profile](docs/qwen4-35b-a3b-dflash-auto.zh-CN.md) adds SM70 attention and
+MoE optimizations. Set `LLAMA_SM70_DFLASH_AUTO=1` with its build to enable the 3/7-token policy.
 
 Remote build, default host `WZU_Server`:
 
@@ -113,6 +124,7 @@ python3 benchmarks/generate_repeated_prompt.py \
 | `qwen4-a3b-baseline` | independent upstream pin (a revision of PR #33695 with Qwen4 DFlash2 support), no patches |
 | `qwen4-a3b` | the same pin plus parallel sampling of speculative verification batches (and a greedy CPU fast path that `llama-server` requests never trigger); only active without `--backend-sampling` |
 | `qwen4-a3b-fused` | `qwen4-a3b` plus hyper-connection small-kernel fusion, argmax-only backend sampling for greedy chains with a multi-block CUDA ARGMAX, and a narrowed token export; +4.3% decode at temperature 0 |
+| `qwen4-a3b-dflash-auto` | `qwen4-a3b-fused` plus sparse KV, sampling and Q6_K MoE changes, with opt-in DFlash2 horizon selection |
 
 `safe` is byte-identical to the pinned baseline; `operator` changes
 floating-point reduction order and is covered by CUDA-versus-CPU reference

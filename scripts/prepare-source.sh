@@ -38,7 +38,7 @@ case "$VARIANT" in
         LLAMA_CPP_COMMIT=$QWEN4_LLAMA_CPP_COMMIT
         PATCHES+=("$ROOT/patches/qwen4-a3b/01-parallel-verification-sampling.patch")
         ;;
-    qwen4-a3b-fused)
+    qwen4-a3b-fused|qwen4-a3b-dflash-auto)
         LLAMA_CPP_COMMIT=$QWEN4_LLAMA_CPP_COMMIT
         PATCHES+=(
             "$ROOT/patches/qwen4-a3b/01-parallel-verification-sampling.patch"
@@ -46,9 +46,17 @@ case "$VARIANT" in
             "$ROOT/patches/qwen4-a3b/03-greedy-backend-sampling.patch"
             "$ROOT/patches/qwen4-a3b/04-hyper-connection-fusion.patch"
         )
+        if [[ "$VARIANT" == qwen4-a3b-dflash-auto ]]; then
+            PATCHES+=(
+                "$ROOT/patches/qwen4-a3b/05-sm70-attention-moe-sampling.patch"
+                "$ROOT/patches/qwen4-a3b/06-sm70-moe-eight.patch"
+                "$ROOT/patches/qwen4-a3b/07-sm70-moe-narrow.patch"
+                "$ROOT/patches/qwen4-a3b/08-dflash2-auto.patch"
+            )
+        fi
         ;;
     *)
-        echo "usage: $0 {baseline|safe|operator|operator-subvocab|operator-subvocab-tuning|inkling-v100|qwen4-a3b-baseline|qwen4-a3b|qwen4-a3b-fused} [destination]" >&2
+        echo "usage: $0 {baseline|safe|operator|operator-subvocab|operator-subvocab-tuning|inkling-v100|qwen4-a3b-baseline|qwen4-a3b|qwen4-a3b-fused|qwen4-a3b-dflash-auto} [destination]" >&2
         exit 2
         ;;
 esac
