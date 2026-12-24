@@ -34,6 +34,15 @@ speculation and the MTP draft does not fit at long context, see the
 [`results/`](results/), and the production communication overlay is
 [`config/sm70-matched-allreduce.sh`](config/sm70-matched-allreduce.sh).
 
+## Serving lab (experimental)
+
+The [portable transport core and CPU-only tests](serving/README.md) cover
+HTTPS connection reuse, lossless gzip and incremental request bodies.
+The [vLLM-inspired scheduling plan](docs/v100-serving-lab.zh-CN.md) is a
+**proposal**, not a replacement inference engine or a GPU speedup claim.
+No model, service or build default changes. Run the transport tests from the
+repository root with Python 3.11+: `python3 -m unittest -v serving.test_transport`.
+
 ## Planned support
 
 - **Edge0-145B** (`edge0-strata`) — 145B latent MoE, ~10.12B active parameters,
